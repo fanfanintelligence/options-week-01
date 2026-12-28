@@ -520,7 +520,7 @@ def cycle() -> None:
 def sweep_stale_open_orders() -> None:
     """On boot, drop any leftover tagged orders not tracked in state."""
     try:
-        items = predicted("/v1/orders?status=accepted").get("items", [])
+        items = predicted("/v1/orders?status=open").get("items", [])
     except HttpFail as exc:
         log(f"open-order sweep skipped: {exc}")
         return
