@@ -11,7 +11,7 @@ DEADLINE_EPOCH=$(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "2027-01-04T21:35:00Z" +%s 2
 export RACE_COMMIT8="${RACE_COMMIT8:-$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null | cut -c1-8)}"
 export MERIDIAN_STATE_DIR="$STATE_DIR"
 if [ -z "${CT_API_KEY:-}" ]; then
-  KEYFILE="$REPO_DIR/../../private/predicted_options_week.txt"
+  KEYFILE="$REPO_DIR/../../../private/predicted_options_week.txt"
   CT_API_KEY="$(cut -d= -f2 "$KEYFILE" 2>/dev/null)"
   export CT_API_KEY
 fi
