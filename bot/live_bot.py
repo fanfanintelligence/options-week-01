@@ -462,6 +462,8 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
 
     quote = quote_for(sym_obj, feed)
     if not quote:
+        if feed == "us":
+            log(f"us {sym}: no usable quote bid={sym_obj.get('bid')} ask={sym_obj.get('ask')}")
         return
 
     held = pos_map.get(sym, {}).get("qty", 0.0)
@@ -555,8 +557,8 @@ def cycle() -> None:
         for item in uni.get("deribit", []):
             manage(item, "deribit", pos_map, equity, halted)
         for row in fresh_us:
-            manage({"symbol": row["symbol"], "price_increment": "0.01",
-                    "qty_increment": "1", "multiplier": "100"}, "us", pos_map, equity, halted)
+            manage(dict(row, price_increment="0.01", qty_increment="1",
+                        multiplier="100"), "us", pos_map, equity, halted)
     finally:
         STATE.save()
 
