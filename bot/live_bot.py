@@ -500,11 +500,20 @@ def cycle() -> None:
         log(f"daily halt: realised {STATE.data['day_realized']:+.2f} <= -{equity * DAILY_HALT_FRAC:.2f}")
 
     uni = STATE.data.get("universe")
-    if not uni or time.time() - STATE.data.get("universe_at", 0) > INSTRUMENT_REFRESH_SEC:
-        uni = build_universe()
-        STATE.data["universe"] = uni
+    # an empty build (rate-limited feed, spreads momentarily all wide) must not
+    # strand held positions unpolled for an hour: keep the previous universe
+    # and retry the rebuild in 15 min instead of 60.
+    live = bool(uni and (uni.get("deribit") or uni.get("us")))
+    gap = INSTRUMENT_REFRESH_SEC if live else 900
+    if not uni or time.time() - STATE.data.get("universe_at", 0) > gap:
+        new_uni = build_universe()
+        if not (new_uni.get("deribit") or new_uni.get("us")) and uni:
+            log("universe rebuild empty; keeping previous, retry in 900s")
+        else:
+            STATE.data["universe"] = new_uni
         STATE.data["universe_at"] = time.time()
         STATE.save()
+        uni = STATE.data["universe"]
 
     pos_map = positions()
 
