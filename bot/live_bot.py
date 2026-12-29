@@ -49,9 +49,11 @@ POLL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "75"))
 INSTRUMENT_REFRESH_SEC = 3600
 REST_MAX_AGE_SEC = 540          # reprice a stale resting order
 MID_DRIFT_REPRICE = 0.012       # reprice if feed mid moved >1.2% since placing
-MAX_SPREAD_FRAC = 0.005         # 50bps gate: skip instruments the feed spreads
-                                # wider than that (150bps books ate the whole
-                                # edge; every round trip through them lost)
+MAX_SPREAD_FRAC = 0.015         # 150bps gate: skip instruments the feed
+                                # spreads wider. 50bps was the goal but live
+                                # Deribit USDC books measured 119-310bps wide
+                                # (2026-12-29), so 50bps admits nothing; 150
+                                # keeps the tightest 1-2 books, drops the rest.
 MIN_EDGE_FRAC = 0.010           # sell floor: entry*(1+this) covers fees+margin;
                                 # a fill below the floor is a guaranteed loss
 EQUITY_FRACTION = 0.01          # <=1% of equity notional per leg
