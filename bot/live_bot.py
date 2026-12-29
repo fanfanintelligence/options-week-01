@@ -103,6 +103,24 @@ def predicted(path: str, payload: dict | None = None, method: str | None = None)
     )
 
 
+def predicted_all(path: str) -> list[dict]:
+    """Paginate a venue list endpoint; the venue sorts by expiration and the
+    first 100-row page hides every later listing."""
+    out: list[dict] = []
+    sep = "&" if "?" in path else "?"
+    cur = None
+    for _ in range(40):
+        p = f"{path}{sep}limit=500"
+        if cur:
+            p += "&cursor=" + urllib.parse.quote(str(cur), safe="")
+        doc = predicted(p)
+        out += doc.get("items", [])
+        cur = doc.get("next_cursor")
+        if not cur:
+            break
+    return out
+
+
 class Yahoo:
     """Delayed US option chains need an A1 cookie + crumb before they answer."""
 
@@ -195,7 +213,7 @@ def deribit_spot(index: str) -> float | None:
 
 
 def pick_deribit(underlying: str, index_name: str) -> list[dict]:
-    items = predicted(f"/v1/instruments?asset_class=option&underlying={underlying}").get("items", [])
+    items = predicted_all(f"/v1/instruments?asset_class=option&underlying={underlying}")
     spot = deribit_spot(index_name)
     ok = [i for i in items
           if i.get("tradable") and i.get("status") == "active"
@@ -236,7 +254,7 @@ def pick_us(symbol: str) -> list[dict]:
     expiry chain for each contract's venue-listed expiration date.
     """
     try:
-        items = predicted(f"/v1/instruments?asset_class=option&underlying={symbol}").get("items", [])
+        items = predicted_all(f"/v1/instruments?asset_class=option&underlying={symbol}")
         res = YAHOO.chain(symbol)
         spot = (res.get("quote") or {}).get("regularMarketPrice")
     except Exception as exc:
