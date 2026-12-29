@@ -49,7 +49,11 @@ POLL_SEC = int(os.environ.get("POLL_INTERVAL_SEC", "75"))
 INSTRUMENT_REFRESH_SEC = 3600
 REST_MAX_AGE_SEC = 540          # reprice a stale resting order
 MID_DRIFT_REPRICE = 0.012       # reprice if feed mid moved >1.2% since placing
-MAX_SPREAD_FRAC = 0.08          # skip instruments whose feed spread is too wide
+MAX_SPREAD_FRAC = 0.005         # 50bps gate: skip instruments the feed spreads
+                                # wider than that (150bps books ate the whole
+                                # edge; every round trip through them lost)
+MIN_EDGE_FRAC = 0.010           # sell floor: entry*(1+this) covers fees+margin;
+                                # a fill below the floor is a guaranteed loss
 EQUITY_FRACTION = 0.01          # <=1% of equity notional per leg
 DAILY_HALT_FRAC = 0.015         # stop new buys after -1.5% realised in a day
 BUY_BELOW_MID_TICKS = 2
@@ -205,7 +209,7 @@ def pick_deribit(underlying: str, index_name: str) -> list[dict]:
         if not q or q["bid"] <= 0:
             continue
         mid = (q["bid"] + q["ask"]) / 2.0
-        if mid > 0 and (q["ask"] - q["bid"]) / mid <= 0.06:
+        if mid > 0 and (q["ask"] - q["bid"]) / mid <= MAX_SPREAD_FRAC:
             picked.append(cand)
         if len(picked) >= UNIVERSE_PER_UNDERLYING:
             break
@@ -421,11 +425,14 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
             STATE.save()
             log(f"FILLED buy {filled} {sym} @ {avg:.2f}")
         elif status == "filled" and rest["side"] == "sell":
-            pnl = (avg - rest.get("cost", avg)) * filled * mult
+            cost = rest.get("cost", avg)
+            pnl = (avg - cost) * filled * mult
             STATE.data["day_realized"] = STATE.data.get("day_realized", 0) + pnl
             STATE.data["books"].pop(sym, None)
             STATE.save()
             log(f"FILLED sell {filled} {sym} @ {avg:.2f} pnl~{pnl:+.2f}")
+            if avg < cost:
+                log(f"WARNING loss-fill despite floor: {sym} avg={avg} cost={cost}")
         else:
             log(f"order {rest['oid']} {sym} terminal status={status}")
         return
@@ -439,11 +446,17 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
 
     held = pos_map.get(sym, {}).get("qty", 0.0)
     if held >= float(q_inc) and sym not in STATE.data["resting"]:
-        # closing leg: maker sell a few ticks over entry, never below the bid
+        # closing leg: maker sell floored at entry*(1+MIN_EDGE_FRAC) so a fill
+        # can never realize a loss. Old code clamped the price DOWN to the ask
+        # (min(..., quote["ask"])), which crossed the book below entry and
+        # turned every repricing into a stop-loss fill. Now: never below the
+        # floor, never below the bid; resting above the ask and waiting is
+        # fine — an unfilled maker order costs nothing, a loss fill does not.
         book = STATE.data["books"].get(sym) or {"entry": quote["mid"], "qty": held}
-        target = book["entry"] + max(SELL_ABOVE_ENTRY_TICKS * inc, 0.008 * quote["mid"])
-        price = min(max(target, quote["bid"]), quote["ask"])
-        price_str = round_price(price, inc, "sell")
+        floor = book["entry"] * (1.0 + MIN_EDGE_FRAC)
+        target = max(floor, book["entry"] + SELL_ABOVE_ENTRY_TICKS * inc)
+        price = max(target, quote["bid"])
+        price_str = round_price(price, inc, "sell")  # rounds up: stays >= floor
         try:
             r = place(sym, "sell", price_str, floor_qty(held, q_inc), "option")
             r["cost"] = book["entry"]
@@ -455,9 +468,11 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
 
     if sym in STATE.data["resting"]:
         return
-    # opening leg: buy a couple ticks under mid, at or above the feed bid
+    # opening leg: buy a couple ticks under mid, capped at the feed bid so the
+    # buy is always a resting maker — the old min(max(target,bid),ask) could
+    # pay the ask and eat the whole spread before a single fill.
     target = quote["mid"] - BUY_BELOW_MID_TICKS * inc
-    price = min(max(target, quote["bid"]), quote["ask"])
+    price = min(target, quote["bid"])
     price_str = round_price(price, inc, "buy")
     qty_str = size_for(quote["mid"], q_inc, mult, equity)
     if float(qty_str) <= 0:
