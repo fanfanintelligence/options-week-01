@@ -62,6 +62,16 @@ SALVAGE_BELOW = 0.70            # 2026-12-30: feed mid < 70% of entry -> the
                                 # bled (-2296 in week-01). Salvage-sell at bid.
 SALVAGE_AGE_H = 18              # ...or held >18h and still underwater
 RACE_END_SALVAGE_EPOCH = datetime(2027, 1, 4, 18, 0, tzinfo=timezone.utc).timestamp()
+# 2026-12-31 (week-01 bleed audit): the Deribit crypto legs bought BOTH wings
+# (call+put) around the money and bled theta on every repricing cycle:
+# realized -855 plus ~600 fees on ETH 1550C/1600C/1550P and BTC 46-48K wings,
+# while every US equity fill sat net positive (+107). Decision: stop opening
+# new deribit legs entirely and salvage existing ones at the bid.
+STOP_DERIBIT = os.environ.get("MERIDIAN_STOP_DERIBIT", "1") == "1"
+# US equities close 21:00Z then sit dark until 04-JAN 14:30Z (holiday+weekend):
+# flatten every US position before the close instead of carrying ATM calls
+# through a 3-day theta/gap window into the 04-JAN scoring mark.
+FLATTEN_EPOCH = datetime(2026, 12, 31, 19, 30, tzinfo=timezone.utc).timestamp()
 EQUITY_FRACTION = 0.01          # <=1% of equity notional per leg
 DAILY_HALT_FRAC = 0.015         # stop new buys after -1.5% realised in a day
 BUY_BELOW_MID_TICKS = 2
@@ -487,6 +497,8 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
         price_str = round_price(price, inc, "sell")  # rounds up: stays >= floor
         salvage = (quote["mid"] < book["entry"] * SALVAGE_BELOW
                    or time.time() > RACE_END_SALVAGE_EPOCH
+                   or time.time() > FLATTEN_EPOCH
+                   or (feed == "deribit" and STOP_DERIBIT)
                    or (book.get("entry_at") and time.time() - book["entry_at"] > SALVAGE_AGE_H * 3600
                        and quote["mid"] < book["entry"]))
         if salvage:
@@ -502,6 +514,13 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
         return
 
     if sym in STATE.data["resting"]:
+        return
+    # 2026-12-31 bleed audit: no new deribit buys (see STOP_DERIBIT); and after
+    # FLATTEN_EPOCH stop opening US legs too — anything bought then would ride
+    # the 3-day equity blackout straight into the scoring mark.
+    if feed == "deribit" and STOP_DERIBIT:
+        return
+    if feed == "us" and time.time() > FLATTEN_EPOCH:
         return
     # opening leg: buy a couple ticks under mid, capped at the feed bid so the
     # buy is always a resting maker — the old min(max(target,bid),ask) could
