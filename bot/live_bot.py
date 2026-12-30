@@ -56,6 +56,12 @@ MAX_SPREAD_FRAC = 0.015         # 150bps gate: skip instruments the feed
                                 # keeps the tightest 1-2 books, drops the rest.
 MIN_EDGE_FRAC = 0.010           # sell floor: entry*(1+this) covers fees+margin;
                                 # a fill below the floor is a guaranteed loss
+SALVAGE_BELOW = 0.70            # 2026-12-30: feed mid < 70% of entry -> the
+                                # floor is fantasy; crash regimes left bags
+                                # resting above the ask for days while theta
+                                # bled (-2296 in week-01). Salvage-sell at bid.
+SALVAGE_AGE_H = 18              # ...or held >18h and still underwater
+RACE_END_SALVAGE_EPOCH = datetime(2027, 1, 4, 18, 0, tzinfo=timezone.utc).timestamp()
 EQUITY_FRACTION = 0.01          # <=1% of equity notional per leg
 DAILY_HALT_FRAC = 0.015         # stop new buys after -1.5% realised in a day
 BUY_BELOW_MID_TICKS = 2
@@ -441,7 +447,7 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
         filled = float(final.get("filled_qty") or 0)
         avg = float(final.get("avg_fill_price") or final.get("limit_price") or rest["price"])
         if status == "filled" and rest["side"] == "buy":
-            STATE.data["books"][sym] = {"entry": avg, "qty": filled}
+            STATE.data["books"][sym] = {"entry": avg, "qty": filled, "entry_at": time.time()}
             STATE.save()
             log(f"FILLED buy {filled} {sym} @ {avg:.2f}")
         elif status == "filled" and rest["side"] == "sell":
@@ -479,6 +485,13 @@ def manage(sym_obj: dict, feed: str, pos_map: dict, equity: float, halted: bool)
         target = max(floor, book["entry"] + SELL_ABOVE_ENTRY_TICKS * inc)
         price = max(target, quote["bid"])
         price_str = round_price(price, inc, "sell")  # rounds up: stays >= floor
+        salvage = (quote["mid"] < book["entry"] * SALVAGE_BELOW
+                   or time.time() > RACE_END_SALVAGE_EPOCH
+                   or (book.get("entry_at") and time.time() - book["entry_at"] > SALVAGE_AGE_H * 3600
+                       and quote["mid"] < book["entry"]))
+        if salvage:
+            price_str = round_price(quote["bid"], inc, "buy")  # round down -> rests at/below bid
+            log(f"SALVAGE {sym}: mid={quote['mid']:.2f} entry={book['entry']:.2f} -> sell @ {price_str}")
         try:
             r = place(sym, "sell", price_str, floor_qty(held, q_inc), "option")
             r["cost"] = book["entry"]
@@ -536,6 +549,39 @@ def cycle() -> None:
         uni = STATE.data["universe"]
 
     pos_map = positions()
+
+    # Bag sweeper (2026-12-30, week-01 bled -2296 on this): positions that
+    # fell out of the active universe — old strikes, delisted listings — get
+    # a salvage sell at bid instead of dying slowly from theta unpolled.
+    uni_syms = {i["symbol"] for i in uni.get("deribit", [])} | {r["symbol"] for r in uni.get("us", [])}
+    for sym, p in pos_map.items():
+        if sym in uni_syms or sym in STATE.data["resting"]:
+            continue
+        q = deribit_quote(sym)
+        if not q and us_in_session:
+            base = re.match(r"^([A-Z.]+)\d{6}", sym)
+            und = base.group(1) if base else None
+            if und:
+                try:
+                    chain = YAHOO.chain(und)
+                    opts = (chain.get("options") or [{}])[0]
+                    for opt in opts.get("calls", []) + opts.get("puts", []):
+                        if opt.get("contractSymbol") == sym:
+                            q = {"bid": float(opt.get("bid") or 0), "ask": float(opt.get("ask") or 0)}
+                            break
+                except Exception:
+                    pass
+        if q and q["bid"] > 0:
+            is_deribit = sym.startswith(("BTC", "ETH"))
+            q_inc = "0.01" if is_deribit else "1"
+            try:
+                r = place(sym, "sell", round_price(q["bid"], float(q_inc), "buy"),
+                          floor_qty(p["qty"], q_inc), "option")
+                r["cost"] = (STATE.data["books"].get(sym) or {}).get("entry", r["price"])
+                STATE.data["resting"][sym] = r
+                log(f"BAGSWEEP {sym} qty={p['qty']} @ {r['price']}")
+            except HttpFail as exc:
+                log(f"bagsweep {sym} refused: {exc}")
 
     # refresh US quotes each cycle from Yahoo (they age fast even delayed)
     fresh_us = []
